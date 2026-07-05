@@ -1,0 +1,27 @@
+# داده و تحلیل
+pandas>=2.0.0
+numpy>=1.24.0
+requests>=2.31.0
+ta>=0.11.0
+pandas-ta            # اندیکاتورهای اضافی موتور سیگنال (Squeeze, Fisher, Coppock)
+TA-Lib               # ۶۱ الگوی کندل‌استیک (اختیاری ولی توصیه‌شده)
+yfinance>=0.2.0      # انس جهانی (fallback/cross-check)
+
+# نمودار
+matplotlib>=3.7.0
+mplfinance>=0.12.10
+
+# تاریخ شمسی (اختیاری)
+jdatetime>=4.0.0
+
+# اخبار
+feedparser>=6.0.0
+
+# مدل محلی (Ollama از طریق HTTP فراخوانی می‌شود؛ نیازی به پکیج خاص نیست)
+
+# تنظیمات
+python-dotenv>=1.0.0
+PyYAML>=6.0.0
+
+# تست
+pytest>=8.0.0

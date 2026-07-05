@@ -1,0 +1,9 @@
+state.json
+state.json.tmp
+output/
+__pycache__/
+.env
+*.pyc
+bot_out.log
+bot_err.log
+.pytest_cache/
