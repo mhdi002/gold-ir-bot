@@ -87,6 +87,88 @@ def _plot_candles(ax, df: pd.DataFrame, title: str):
     _jalali_xaxis(ax, df)
 
 
+def _annotate_signal_panel(ax, full_df: pd.DataFrame, df: pd.DataFrame, signal: dict,
+                           *, fair_series: pd.Series | None = None,
+                           fair_label: str = "Fair value (intrinsic)") -> None:
+    """S/R، خط ارزش ذاتی، ورود/حدضرر/حدسود، مارکر خرید/فروش و الگوهای کندلی
+    را روی محور یک دارایی رسم می‌کند. مشترک بین طلا و تتر."""
+    x = list(range(len(df)))
+    for s in signal.get("supports", []):
+        ax.axhline(s, color="#2e7d32", lw=1.1, ls="--", alpha=0.8)
+        ax.annotate(f"S {s:,.0f}", xy=(len(df) - 1, s), xytext=(2, 0),
+                    textcoords="offset points", color="#2e7d32", fontsize=7.5, va="center")
+    for r in signal.get("resistances", []):
+        ax.axhline(r, color="#c62828", lw=1.1, ls="--", alpha=0.8)
+        ax.annotate(f"R {r:,.0f}", xy=(len(df) - 1, r), xytext=(2, 0),
+                    textcoords="offset points", color="#c62828", fontsize=7.5, va="center")
+
+    if fair_series is not None:
+        try:
+            ax.plot(x, fair_series.values, color="#1565c0", lw=1.3, ls=":",
+                    alpha=0.9, label=fair_label)
+        except Exception as exc:
+            logger.debug("رسم ارزش ذاتی ناموفق: %s", exc)
+
+    action = signal.get("action", "HOLD")
+    if signal.get("entry"):
+        ax.axhline(signal["entry"], color="#1565c0", lw=1.0, ls="-", alpha=0.6)
+        if signal.get("stop_loss"):
+            ax.axhline(signal["stop_loss"], color="#d32f2f", lw=1.0, ls="-.", alpha=0.7)
+            ax.annotate("SL", xy=(0, signal["stop_loss"]), color="#d32f2f", fontsize=8)
+        if signal.get("take_profit"):
+            ax.axhline(signal["take_profit"], color="#2e7d32", lw=1.0, ls="-.", alpha=0.7)
+            ax.annotate("TP", xy=(0, signal["take_profit"]), color="#2e7d32", fontsize=8)
+
+    if action == "BUY":
+        ax.annotate("BUY", xy=(len(df) - 1, df["low"].iloc[-1]),
+                    xytext=(len(df) - 1, df["low"].iloc[-1] - (df["high"].max() - df["low"].min()) * 0.06),
+                    ha="center", color="white", fontsize=9, fontweight="bold",
+                    bbox=dict(boxstyle="round", fc="#2e7d32", ec="none"),
+                    arrowprops=dict(arrowstyle="->", color="#2e7d32"))
+    elif action == "SELL":
+        ax.annotate("SELL", xy=(len(df) - 1, df["high"].iloc[-1]),
+                    xytext=(len(df) - 1, df["high"].iloc[-1] + (df["high"].max() - df["low"].min()) * 0.06),
+                    ha="center", color="white", fontsize=9, fontweight="bold",
+                    bbox=dict(boxstyle="round", fc="#c62828", ec="none"),
+                    arrowprops=dict(arrowstyle="->", color="#c62828"))
+
+    offset = len(full_df) - len(df)
+    span = (df["high"].max() - df["low"].min()) or 1.0
+    for cp in signal.get("candle_patterns", []):
+        pos = cp.get("bar_index", -1) - offset
+        if pos < 0 or pos >= len(df):
+            continue
+        bullish = cp.get("direction") == "BUY"
+        color = "#2e7d32" if bullish else "#c62828"
+        if bullish:
+            ypt = float(df["low"].iloc[pos]) - span * 0.02
+            ax.plot(pos, ypt, marker="^", color=color, ms=8, zorder=5)
+            ax.annotate(cp.get("label", ""), xy=(pos, ypt), xytext=(0, -10),
+                        textcoords="offset points", ha="center", va="top",
+                        fontsize=6.5, color=color, rotation=45)
+        else:
+            ypt = float(df["high"].iloc[pos]) + span * 0.02
+            ax.plot(pos, ypt, marker="v", color=color, ms=8, zorder=5)
+            ax.annotate(cp.get("label", ""), xy=(pos, ypt), xytext=(0, 10),
+                        textcoords="offset points", ha="center", va="bottom",
+                        fontsize=6.5, color=color, rotation=45)
+
+    pat = signal.get("pattern")
+    label_bits = []
+    if pat:
+        label_bits.append(f"Setup: {pat}" + (" ✓confirmed" if signal.get("pattern_confirmed") else ""))
+    if signal.get("chart_pattern") and signal["chart_pattern"] != "none":
+        label_bits.append(f"Chart: {signal['chart_pattern']}")
+    cp_count = len(signal.get("candle_patterns", []))
+    if cp_count:
+        label_bits.append(f"{cp_count} candle patterns marked (▲bull ▼bear)")
+    if label_bits:
+        ax.text(0.01, 0.97, "\n".join(label_bits), transform=ax.transAxes,
+                fontsize=7.5, va="top", color="#4527a0",
+                bbox=dict(boxstyle="round", fc="#ede7f6", ec="#b39ddb"))
+    ax.legend(loc="upper right", fontsize=7, framealpha=0.7)
+
+
 def render_chart(market: dict, signal: dict, out_path: str,
                  *, bars: int = 90) -> str:
     """نمودار سه‌پنلی را می‌سازد و در out_path ذخیره می‌کند. مسیر فایل را برمی‌گرداند."""
@@ -108,92 +190,11 @@ def render_chart(market: dict, signal: dict, out_path: str,
 
     # --- پنل طلای ۱۸ عیار ---
     _plot_candles(ax_gold, g, "Gold 18K — Iran (Toman/gram)")
-
-    x = list(range(len(g)))
-    # حمایت‌ها (سبز) و مقاومت‌ها (قرمز)
-    for s in signal.get("supports", []):
-        ax_gold.axhline(s, color="#2e7d32", lw=1.1, ls="--", alpha=0.8)
-        ax_gold.annotate(f"S {s:,.0f}", xy=(len(g) - 1, s), xytext=(2, 0),
-                         textcoords="offset points", color="#2e7d32",
-                         fontsize=7.5, va="center")
-    for r in signal.get("resistances", []):
-        ax_gold.axhline(r, color="#c62828", lw=1.1, ls="--", alpha=0.8)
-        ax_gold.annotate(f"R {r:,.0f}", xy=(len(g) - 1, r), xytext=(2, 0),
-                         textcoords="offset points", color="#c62828",
-                         fontsize=7.5, va="center")
-
-    # خط ارزش ذاتی/نظری (حباب)
     try:
         fair = build_fair_value_series(g_full, ounce_full, usd_full).tail(bars)
-        ax_gold.plot(x, fair.values, color="#1565c0", lw=1.3, ls=":",
-                     alpha=0.9, label="Fair value (intrinsic)")
-    except Exception as exc:
-        logger.debug("رسم ارزش ذاتی ناموفق: %s", exc)
-
-    # خطوط ورود/حدضرر/حدسود
-    action = signal.get("action", "HOLD")
-    if signal.get("entry"):
-        ax_gold.axhline(signal["entry"], color="#1565c0", lw=1.0, ls="-", alpha=0.6)
-        if signal.get("stop_loss"):
-            ax_gold.axhline(signal["stop_loss"], color="#d32f2f", lw=1.0, ls="-.", alpha=0.7)
-            ax_gold.annotate("SL", xy=(0, signal["stop_loss"]), color="#d32f2f", fontsize=8)
-        if signal.get("take_profit"):
-            ax_gold.axhline(signal["take_profit"], color="#2e7d32", lw=1.0, ls="-.", alpha=0.7)
-            ax_gold.annotate("TP", xy=(0, signal["take_profit"]), color="#2e7d32", fontsize=8)
-
-    # مارکر خرید/فروش روی آخرین کندل
-    last_price = float(g["close"].iloc[-1])
-    if action == "BUY":
-        ax_gold.annotate("BUY", xy=(len(g) - 1, g["low"].iloc[-1]),
-                         xytext=(len(g) - 1, g["low"].iloc[-1] - (g["high"].max() - g["low"].min()) * 0.06),
-                         ha="center", color="white", fontsize=9, fontweight="bold",
-                         bbox=dict(boxstyle="round", fc="#2e7d32", ec="none"),
-                         arrowprops=dict(arrowstyle="->", color="#2e7d32"))
-    elif action == "SELL":
-        ax_gold.annotate("SELL", xy=(len(g) - 1, g["high"].iloc[-1]),
-                         xytext=(len(g) - 1, g["high"].iloc[-1] + (g["high"].max() - g["low"].min()) * 0.06),
-                         ha="center", color="white", fontsize=9, fontweight="bold",
-                         bbox=dict(boxstyle="round", fc="#c62828", ec="none"),
-                         arrowprops=dict(arrowstyle="->", color="#c62828"))
-
-    # --- علامت‌گذاری الگوهای کندلی اخیر روی خود کندل‌ها ---
-    # bar_index در داده‌ی کامل است؛ به موقعیت پنجره‌ی نمایش نگاشت می‌شود.
-    offset = len(g_full) - len(g)
-    span = (g["high"].max() - g["low"].min()) or 1.0
-    for cp in signal.get("candle_patterns", []):
-        pos = cp.get("bar_index", -1) - offset
-        if pos < 0 or pos >= len(g):
-            continue  # خارج از پنجره‌ی نمایش
-        bullish = cp.get("direction") == "BUY"
-        color = "#2e7d32" if bullish else "#c62828"
-        if bullish:
-            ypt = float(g["low"].iloc[pos]) - span * 0.02
-            ax_gold.plot(pos, ypt, marker="^", color=color, ms=8, zorder=5)
-            ax_gold.annotate(cp.get("label", ""), xy=(pos, ypt),
-                             xytext=(0, -10), textcoords="offset points",
-                             ha="center", va="top", fontsize=6.5, color=color, rotation=45)
-        else:
-            ypt = float(g["high"].iloc[pos]) + span * 0.02
-            ax_gold.plot(pos, ypt, marker="v", color=color, ms=8, zorder=5)
-            ax_gold.annotate(cp.get("label", ""), xy=(pos, ypt),
-                             xytext=(0, 10), textcoords="offset points",
-                             ha="center", va="bottom", fontsize=6.5, color=color, rotation=45)
-
-    # برچسب الگوی پرایس‌اکشن تأییدشده (در صورت وجود)
-    pat = signal.get("pattern")
-    label_bits = []
-    if pat:
-        label_bits.append(f"Setup: {pat}" + (" ✓confirmed" if signal.get("pattern_confirmed") else ""))
-    if signal.get("chart_pattern") and signal["chart_pattern"] != "none":
-        label_bits.append(f"Chart: {signal['chart_pattern']}")
-    cp_count = len(signal.get("candle_patterns", []))
-    if cp_count:
-        label_bits.append(f"{cp_count} candle patterns marked (▲bull ▼bear)")
-    if label_bits:
-        ax_gold.text(0.01, 0.97, "\n".join(label_bits), transform=ax_gold.transAxes,
-                     fontsize=7.5, va="top", color="#4527a0",
-                     bbox=dict(boxstyle="round", fc="#ede7f6", ec="#b39ddb"))
-    ax_gold.legend(loc="upper right", fontsize=7, framealpha=0.7)
+    except Exception:
+        fair = None
+    _annotate_signal_panel(ax_gold, g_full, g, signal, fair_series=fair)
 
     # --- پنل انس جهانی ---
     _plot_candles(ax_ounce, ounce, "Gold Ounce — XAU/USD (USD)")
@@ -201,6 +202,8 @@ def render_chart(market: dict, signal: dict, out_path: str,
     _plot_candles(ax_usd, usd, "USD / IRR — Free market (Toman)")
 
     # عنوان کلی
+    action = signal.get("action", "HOLD")
+    last_price = float(g["close"].iloc[-1])
     corr = signal.get("correlation", {})
     bubble = corr.get("bubble_pct", "?")
     head = (f"Iran Gold Analysis  |  {action}  |  "
@@ -212,6 +215,49 @@ def render_chart(market: dict, signal: dict, out_path: str,
     fig.savefig(out_path, bbox_inches="tight", facecolor="white")
     plt.close(fig)
     logger.info("چارت ذخیره شد: %s", out_path)
+    return out_path
+
+
+def render_tether_chart(market: dict, signal: dict, out_path: str,
+                        *, bars: int = 90) -> str:
+    """نمودار دوپنلی تتر/تومان + دلار آزاد (برای مقایسه پرمیوم)."""
+    if mpf is None:
+        raise RuntimeError("mplfinance نصب نیست؛ نمی‌توان چارت ساخت")
+
+    t_full = market["tether"]
+    usd_full = market["usd"]
+    t = t_full.tail(bars)
+    usd = usd_full.tail(bars)
+
+    fig = plt.figure(figsize=(11, 8.5), dpi=110)
+    gs = fig.add_gridspec(2, 1, height_ratios=[1.5, 1], hspace=0.28)
+    ax_t = fig.add_subplot(gs[0])
+    ax_usd = fig.add_subplot(gs[1])
+
+    _plot_candles(ax_t, t, "Tether (USDT) — Iran free market (Toman)")
+    try:
+        idx = t_full.index
+        fair = usd_full["close"].reindex(idx).ffill().tail(bars)
+    except Exception:
+        fair = None
+    _annotate_signal_panel(ax_t, t_full, t, signal, fair_series=fair,
+                           fair_label="Official USD rate (peg)")
+
+    _plot_candles(ax_usd, usd, "USD / IRR — Free market (Toman)")
+
+    action = signal.get("action", "HOLD")
+    last_price = float(t["close"].iloc[-1])
+    corr = signal.get("correlation", {})
+    premium = corr.get("bubble_pct", "?")
+    head = (f"Tether (USDT/IRT) Analysis  |  {action}  |  "
+            f"Price {last_price:,.0f} T  |  Premium {premium}%  |  "
+            f"{t.index[-1].date()}")
+    fig.suptitle(head, fontsize=12, fontweight="bold", y=0.995)
+
+    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
+    fig.savefig(out_path, bbox_inches="tight", facecolor="white")
+    plt.close(fig)
+    logger.info("چارت تتر ذخیره شد: %s", out_path)
     return out_path
 
 

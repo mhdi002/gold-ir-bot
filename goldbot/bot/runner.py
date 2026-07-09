@@ -15,9 +15,9 @@ import logging
 import os
 import time
 
-from goldbot.analysis.analyzer import analyze
+from goldbot.analysis.analyzer import analyze, analyze_tether
 from goldbot.bot.bale_bot import BaleBot, WELCOME, GOODBYE, extract_commands
-from goldbot.bot.chart import render_chart
+from goldbot.bot.chart import render_chart, render_tether_chart
 from goldbot.data.data_sources import load_market
 from goldbot.intel.llm_explain import explain
 from goldbot.intel.news_ir import gather_iran_news
@@ -31,51 +31,61 @@ OUTPUT_DIR = os.path.join(_PROJECT_ROOT, "output")
 
 
 def run_analysis_cycle(bot: BaleBot, *, force: bool = False,
-                       use_llm: bool = True, send_hold: bool = False) -> dict:
-    """یک چرخه تحلیل کامل. اگر سیگنال جدید بود به مشترکین می‌فرستد.
+                       use_llm: bool = True, send_hold: bool = False,
+                       asset: str = "gold", market: dict | None = None) -> dict:
+    """یک چرخه تحلیل کامل برای یک دارایی (طلا یا تتر). اگر سیگنال جدید بود ارسال می‌شود.
 
     force: حتی اگر سیگنال جدید نباشد بفرست (برای تست).
     send_hold: آیا سیگنال HOLD هم ارسال شود؟ (پیش‌فرض خیر — فقط BUY/SELL)
+    asset: "gold" یا "tether" — تعیین می‌کند کدام تحلیلگر/چارت/امضا استفاده شود.
+    market: در صورت ارسال، از این داده استفاده می‌شود (برای اجتناب از واکشی تکراری
+            وقتی چند دارایی در یک چرخه تحلیل می‌شوند).
     خروجی: dict خلاصه نتیجه.
     """
-    api_key = os.getenv("BRSAPI_KEY", "")
-    market = load_market(api_key)
-    if market["gold18"] is None:
-        logger.error("داده طلا در دسترس نیست؛ چرخه لغو شد")
-        return {"ok": False, "reason": "no_data"}
+    if market is None:
+        api_key = os.getenv("BRSAPI_KEY", "")
+        market = load_market(api_key)
 
-    sig_obj = analyze(market)
+    data_key = "tether" if asset == "tether" else "gold18"
+    if market.get(data_key) is None:
+        logger.error("داده %s در دسترس نیست؛ چرخه لغو شد", asset)
+        return {"ok": False, "reason": "no_data", "asset": asset}
+
+    sig_obj = analyze_tether(market) if asset == "tether" else analyze(market)
     sig = sig_obj.as_dict()
     signature = sig["signature"]
     action = sig["action"]
 
-    is_new = st.is_new_signal(signature)
+    is_new = st.is_new_signal(signature, asset=asset)
     presentable = action in ("BUY", "SELL") or send_hold
 
-    summary = {"ok": True, "action": action, "signature": signature,
+    summary = {"ok": True, "asset": asset, "action": action, "signature": signature,
                "is_new": is_new, "sent": False, "subscribers": len(st.get_subscribers())}
 
     if not (force or (is_new and presentable)):
-        logger.info("سیگنال جدید/قابل‌ارائه نیست (action=%s, new=%s) — ارسال نشد",
-                    action, is_new)
+        logger.info("[%s] سیگنال جدید/قابل‌ارائه نیست (action=%s, new=%s) — ارسال نشد",
+                    asset, action, is_new)
         # امضا را به‌روز کن تا تغییرات HOLD ردیابی شوند ولی ارسال نشود
-        st.update_signal(signature, action, time.time())
+        st.update_signal(signature, action, time.time(), asset=asset)
         return summary
 
     subs = st.get_subscribers()
     if not subs:
-        logger.info("مشترکی وجود ندارد؛ سیگنال %s آماده بود ولی گیرنده‌ای نیست", action)
-        st.update_signal(signature, action, time.time())
+        logger.info("[%s] مشترکی وجود ندارد؛ سیگنال %s آماده بود ولی گیرنده‌ای نیست", asset, action)
+        st.update_signal(signature, action, time.time(), asset=asset)
         summary["reason"] = "no_subscribers"
         return summary
 
     # اخبار + تحلیل متنی + چارت
     news = gather_iran_news()
-    text, raw = explain(sig, news, use_llm=use_llm)
+    text, raw = explain(sig, news, use_llm=use_llm, asset=asset)
     os.makedirs(OUTPUT_DIR, exist_ok=True)
-    chart_path = os.path.join(OUTPUT_DIR, "signal_chart.png")
+    chart_path = os.path.join(OUTPUT_DIR, f"signal_chart_{asset}.png")
     try:
-        render_chart(market, sig, chart_path)
+        if asset == "tether":
+            render_tether_chart(market, sig, chart_path)
+        else:
+            render_chart(market, sig, chart_path)
         has_chart = True
     except Exception as exc:
         logger.error("ساخت چارت ناموفق: %s", exc)
@@ -86,7 +96,7 @@ def run_analysis_cycle(bot: BaleBot, *, force: bool = False,
         try:
             if has_chart:
                 # کپشن کوتاه + متن کامل جداگانه (کپشن بله محدود است)
-                bot.send_photo(cid, chart_path, caption=_short_caption(sig))
+                bot.send_photo(cid, chart_path, caption=_short_caption(sig, asset))
                 bot.send_message(cid, text)
             else:
                 bot.send_message(cid, text)
@@ -94,23 +104,26 @@ def run_analysis_cycle(bot: BaleBot, *, force: bool = False,
         except Exception as exc:
             logger.warning("ارسال به %s ناموفق: %s", cid, exc)
 
-    st.update_signal(signature, action, time.time())
+    st.update_signal(signature, action, time.time(), asset=asset)
     summary["sent"] = True
     summary["sent_count"] = sent
     summary["analysis_source"] = raw.get("_source")
-    logger.info("سیگنال %s برای %d مشترک ارسال شد", action, sent)
+    logger.info("[%s] سیگنال %s برای %d مشترک ارسال شد", asset, action, sent)
     return summary
 
 
-def _short_caption(sig: dict) -> str:
+def _short_caption(sig: dict, asset: str = "gold") -> str:
     emoji = {"BUY": "🟢 خرید", "SELL": "🔴 فروش", "HOLD": "🟡 صبر"}.get(sig["action"], sig["action"])
-    cap = [f"📊 طلای ۱۸ عیار — {emoji}",
-           f"💰 {sig['price']:,} تومان/گرم"]
+    label = "تتر (USDT/تومان)" if asset == "tether" else "طلای ۱۸ عیار"
+    unit = "تومان" if asset == "tether" else "تومان/گرم"
+    cap = [f"📊 {label} — {emoji}",
+           f"💰 {sig['price']:,} {unit}"]
     if sig.get("entry"):
         cap.append(f"🎯 ورود {sig['entry']:,} | حدضرر {sig['stop_loss']:,} | حدسود {sig['take_profit']:,}")
     corr = sig.get("correlation", {})
     if corr:
-        cap.append(f"🌍 حباب {corr.get('bubble_pct')}%")
+        tag = "پرمیوم" if asset == "tether" else "حباب"
+        cap.append(f"🌍 {tag} {corr.get('bubble_pct')}%")
     cap.append("👇 تحلیل کامل در پیام بعدی")
     return "\n".join(cap)
 
@@ -168,17 +181,33 @@ def _notify_all(bot: BaleBot, text: str) -> int:
     return sent
 
 
+def _run_all_cycles(bot: BaleBot, *, force: bool, use_llm: bool, send_hold: bool,
+                    include_tether: bool) -> list[dict]:
+    """طلا (و در صورت فعال بودن، تتر) را در یک واکشی بازار مشترک تحلیل می‌کند."""
+    api_key = os.getenv("BRSAPI_KEY", "")
+    market = load_market(api_key)
+    results = [run_analysis_cycle(bot, force=force, use_llm=use_llm,
+                                  send_hold=send_hold, asset="gold", market=market)]
+    if include_tether and market.get("tether") is not None:
+        results.append(run_analysis_cycle(bot, force=force, use_llm=use_llm,
+                                          send_hold=send_hold, asset="tether", market=market))
+    return results
+
+
 def run_bot(*, analysis_interval_min: int = 10, poll_interval_sec: int = 20,
             use_llm: bool = True, send_hold: bool = False,
             send_on_start: bool = True,
             price_change_pct: float = 1.0,
-            heartbeat_hours: float = 6.0) -> None:
+            heartbeat_hours: float = 6.0,
+            include_tether: bool = True) -> None:
     """حلقه دائمی ربات. تا Ctrl+C ادامه دارد.
 
     analysis_interval_min: هر چند دقیقه یکبار تحلیل کامل (پیش‌فرض ۱۰).
     price_change_pct: اگر قیمت بیش از این درصد تغییر کرد، فوراً تحلیل جدید بده.
     heartbeat_hours: اگر این‌قدر ساعت هیچ پیامی ارسال نشد، پیام «زنده‌ام» بفرست
                      تا مشترک مطمئن باشد سیستم فعال است (۰ = خاموش).
+    include_tether: علاوه بر طلا، تتر/تومان هم هر چرخه تحلیل و (در صورت سیگنال
+                    جدید) ارسال شود.
     """
     bot = BaleBot()
     me = bot.get_me()
@@ -194,9 +223,10 @@ def run_bot(*, analysis_interval_min: int = 10, poll_interval_sec: int = 20,
 
     # ── پیام تضمین فعال‌بودن: همیشه هنگام استارت به همه مشترکین ──────────────
     p0 = _get_live_price(api_key)
-    startup = "🟢 ربات تحلیل طلای ۱۸ عیار روشن شد و در حال پایش بازار است."
+    assets_label = "طلای ۱۸ عیار و تتر" if include_tether else "طلای ۱۸ عیار"
+    startup = f"🟢 ربات تحلیل {assets_label} روشن شد و در حال پایش بازار است."
     if p0:
-        startup += f"\n💰 قیمت فعلی: {p0:,.0f} تومان/گرم"
+        startup += f"\n💰 قیمت طلا: {p0:,.0f} تومان/گرم"
     startup += "\nهر سیگنال جدید خرید/فروش فوراً برای شما ارسال می‌شود."
     n0 = _notify_all(bot, startup)
     if n0:
@@ -206,8 +236,9 @@ def run_bot(*, analysis_interval_min: int = 10, poll_interval_sec: int = 20,
     # تحلیل اولیه هنگام استارت (برای مشترکین فعلی، اگر باشند)
     if send_on_start and st.get_subscribers():
         try:
-            res = run_analysis_cycle(bot, force=True, use_llm=use_llm, send_hold=True)
-            if res.get("sent"):
+            results = _run_all_cycles(bot, force=True, use_llm=use_llm,
+                                      send_hold=True, include_tether=include_tether)
+            if any(r.get("sent") for r in results):
                 last_push = time.time()
         except Exception as exc:
             logger.error("چرخه اولیه ناموفق: %s", exc)
@@ -219,8 +250,9 @@ def run_bot(*, analysis_interval_min: int = 10, poll_interval_sec: int = 20,
             new_subs = poll_updates(bot)
             # اگر مشترک تازه‌ای آمد، فوراً یک تحلیل برایش بفرست
             if new_subs:
-                res = run_analysis_cycle(bot, force=True, use_llm=use_llm, send_hold=True)
-                if res.get("sent"):
+                results = _run_all_cycles(bot, force=True, use_llm=use_llm,
+                                          send_hold=True, include_tether=include_tether)
+                if any(r.get("sent") for r in results):
                     last_push = time.time()
                 last_analysis = time.time()
                 last_price = _get_live_price(api_key)
@@ -241,8 +273,9 @@ def run_bot(*, analysis_interval_min: int = 10, poll_interval_sec: int = 20,
 
             # --- اجرای چرخه تحلیل ---
             if price_jump or elapsed >= analysis_interval_min * 60:
-                res = run_analysis_cycle(bot, force=False, use_llm=use_llm, send_hold=send_hold)
-                if res.get("sent"):
+                results = _run_all_cycles(bot, force=False, use_llm=use_llm,
+                                          send_hold=send_hold, include_tether=include_tether)
+                if any(r.get("sent") for r in results):
                     last_push = time.time()
                 last_analysis = time.time()
 

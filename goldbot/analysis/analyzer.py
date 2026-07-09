@@ -179,11 +179,15 @@ def _atr(df: pd.DataFrame, period: int = 14) -> float:
 #  تحلیل اصلی                                                                  #
 # --------------------------------------------------------------------------- #
 
-def analyze(market: dict, *, min_abs_score: float = 22.0) -> GoldSignal:
-    """تحلیل کامل طلای ۱۸ عیار: موتور ۳۶اندیکاتوری + الگوها + همبستگی جهانی."""
-    g = market["gold18"]
+def _analyze_core(g: pd.DataFrame, *, symbol_id: str, min_abs_score: float,
+                  corr_pressure: float, corr_note: str, corr_dict: dict) -> GoldSignal:
+    """هسته مشترک تحلیل: موتور ۳۶اندیکاتوری + الگوها + S/R + قواعد پرایس‌اکشن.
+
+    مستقل از دارایی — با گرم ۱۸ع طلا و تتر/تومان هر دو کار می‌کند. فقط فشار
+    همبستگی (corr_pressure) و یادداشت آن با توجه به دارایی از بیرون تزریق می‌شود.
+    """
     if g is None or len(g) < 50:
-        raise ValueError("داده طلای ۱۸ع کافی نیست (حداقل ۵۰ کندل لازم است)")
+        raise ValueError(f"داده {symbol_id} کافی نیست (حداقل ۵۰ کندل لازم است)")
 
     price = float(g["close"].iloc[-1])
     atr = _atr(g)
@@ -192,7 +196,7 @@ def analyze(market: dict, *, min_abs_score: float = 22.0) -> GoldSignal:
 
     # --- موتور سیگنال کامل پروژه ۱۲۳ (۳۶ اندیکاتور) روی تایم‌فریم روزانه ---
     candles = _df_to_candles(g)
-    tf = se._score_timeframe(candles, "IR_GOLD_18K")
+    tf = se._score_timeframe(candles, symbol_id)
     eng_score = float(tf.get("score", 0.0))           # [-1, 1]
     eng_signals = tf.get("signals", [])
     regime = tf.get("regime", "unknown")
@@ -213,17 +217,7 @@ def analyze(market: dict, *, min_abs_score: float = 22.0) -> GoldSignal:
     # --- ستاپ‌های پرایس‌اکشن معتبر اخیر (روند+S/R+تأیید) برای نمایش روی چارت ---
     candle_hits = detect_price_action_setups(g, lookback=45, max_hits=8)
 
-    # --- همبستگی جهانی ---
-    corr_rep: CorrelationReport | None = None
-    corr_pressure = 0.0
-    if market.get("ounce") is not None and market.get("usd") is not None:
-        try:
-            corr_rep = analyze_correlation(g, market["ounce"], market["usd"])
-            corr_pressure = correlation_pressure(corr_rep)
-        except Exception as exc:
-            logger.warning("تحلیل همبستگی ناموفق: %s", exc)
-
-    # --- ترکیب امتیاز: موتور ۶۰٪، همبستگی جهانی ۲۵٪، الگوی تأییدشده ۱۵٪ ---
+    # --- ترکیب امتیاز: موتور ۶۰٪، همبستگی/پرمیوم ۲۵٪، الگوی تأییدشده ۱۵٪ ---
     pattern_vote = 0.0
     if setup is not None:
         pattern_vote = (1.0 if setup.direction == "BUY" else -1.0) * setup.confidence
@@ -284,8 +278,8 @@ def analyze(market: dict, *, min_abs_score: float = 22.0) -> GoldSignal:
             d_dir = "صعودی" if recent.direction == "BUY" else "نزولی"
             conf_tag = " (تأیید اندیکاتور)" if recent.confirmed else ""
             reasons.append(f"الگوی کندلی اخیر: {recent.label} ({d_dir}){conf_tag}")
-    if corr_rep is not None:
-        reasons.append(corr_rep.note)
+    if corr_note:
+        reasons.append(corr_note)
 
     # --- تصمیم و سطوح ورود/خروج ---
     action = "HOLD"
@@ -369,9 +363,84 @@ def analyze(market: dict, *, min_abs_score: float = 22.0) -> GoldSignal:
         indicators=_snap_early,
         indicator_signals=[(n, round(float(v), 2)) for n, v in eng_signals],
         reasons=reasons,
-        correlation=corr_rep.as_dict() if corr_rep else {},
+        correlation=corr_dict,
         signature=signature,
     )
+
+
+def analyze(market: dict, *, min_abs_score: float = 22.0) -> GoldSignal:
+    """تحلیل کامل طلای ۱۸ عیار: موتور ۳۶اندیکاتوری + الگوها + همبستگی جهانی."""
+    g = market["gold18"]
+    corr_pressure = 0.0
+    corr_note = ""
+    corr_dict: dict = {}
+    if g is not None and market.get("ounce") is not None and market.get("usd") is not None:
+        try:
+            corr_rep = analyze_correlation(g, market["ounce"], market["usd"])
+            corr_pressure = correlation_pressure(corr_rep)
+            corr_note = corr_rep.note
+            corr_dict = corr_rep.as_dict()
+        except Exception as exc:
+            logger.warning("تحلیل همبستگی ناموفق: %s", exc)
+    return _analyze_core(g, symbol_id="IR_GOLD_18K", min_abs_score=min_abs_score,
+                         corr_pressure=corr_pressure, corr_note=corr_note, corr_dict=corr_dict)
+
+
+def analyze_tether(market: dict, *, min_abs_score: float = 22.0) -> GoldSignal:
+    """تحلیل کامل تتر/تومان: همان موتور کامل + پرمیوم نسبت به دلار آزاد رسمی.
+
+    تتر روی صرافی‌های ایرانی نظری برابر ۱ دلار است؛ اما به‌خاطر تقاضای کریپتو/
+    خروج سرمایه معمولاً با «پرمیوم» نسبت به نرخ آزاد دلار معامله می‌شود. این
+    پرمیوم دقیقاً نقش «حباب» طلا را بازی می‌کند: پرمیوم بالا = تتر گران / ریسک
+    اصلاح، پرمیوم منفی = تتر ارزان نسبت به دلار رسمی.
+    """
+    t = market.get("tether")
+    corr_pressure = 0.0
+    corr_note = ""
+    corr_dict: dict = {}
+    if t is not None and market.get("usd") is not None:
+        try:
+            usd = market["usd"]
+            idx = t.index
+            usd_aligned = usd["close"].reindex(idx).ffill()
+            actual = float(t["close"].iloc[-1])
+            fair = float(usd_aligned.iloc[-1])
+            premium = (actual / fair - 1.0) if fair > 0 else 0.0
+
+            t_ret = t["close"].pct_change().dropna()
+            u_ret = usd_aligned.pct_change().dropna()
+            n = min(len(t_ret), len(u_ret))
+            corr_usd = 0.0
+            if n >= 20:
+                a = t_ret.tail(n).reset_index(drop=True)
+                b = u_ret.tail(n).reset_index(drop=True)
+                c = np.corrcoef(a.values, b.values)[0, 1]
+                corr_usd = 0.0 if np.isnan(c) else float(c)
+
+            # فشار پیش‌بینی‌کننده: پرمیوم بالا → فشار فروش، پرمیوم پایین/منفی → فشار خرید
+            corr_pressure = 0.0
+            if premium > 0.03:
+                corr_pressure = -float(np.clip((premium - 0.03) * 6, 0, 0.6))
+            elif premium < -0.01:
+                corr_pressure = float(np.clip((-premium) * 6, 0, 0.6))
+
+            corr_note = (
+                f"پرمیوم تتر نسبت به دلار آزاد: {premium*100:+.1f}٪. "
+                + ("تتر گران‌تر از دلار رسمی معامله می‌شود (ریسک اصلاح)." if premium > 0.03
+                   else "تتر نزدیک یا زیر نرخ دلار رسمی است (فرصت نسبی)." if premium < -0.01
+                   else "پرمیوم در محدوده عادی است.")
+            )
+            corr_dict = {
+                "fair_value": round(fair), "actual": round(actual),
+                "bubble_pct": round(premium * 100, 2), "lag_days": 0,
+                "corr_ounce": 0.0, "corr_usd": round(corr_usd, 2), "driver": "usd",
+                "ounce_chg_5d_pct": 0.0, "usd_chg_5d_pct": 0.0, "fair_chg_5d_pct": 0.0,
+                "note": corr_note,
+            }
+        except Exception as exc:
+            logger.warning("محاسبه پرمیوم تتر ناموفق: %s", exc)
+    return _analyze_core(t, symbol_id="USDT_IRT", min_abs_score=min_abs_score,
+                         corr_pressure=corr_pressure, corr_note=corr_note, corr_dict=corr_dict)
 
 
 if __name__ == "__main__":

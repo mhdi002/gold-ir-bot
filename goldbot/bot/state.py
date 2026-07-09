@@ -88,13 +88,21 @@ def get_offset() -> int:
     return int(load_state().get("update_offset", 0))
 
 
-def update_signal(signature: str, action: str, ts: float) -> None:
+def update_signal(signature: str, action: str, ts: float, *, asset: str = "gold") -> None:
+    """امضای آخرین سیگنال یک دارایی را ذخیره می‌کند.
+
+    asset="gold" برای سازگاری با state.json قدیمی از کلیدهای بدون پسوند
+    (last_signature/last_action) استفاده می‌کند؛ سایر دارایی‌ها (مثل tether)
+    کلید مجزا (last_signature_tether) دارند تا سیگنال‌ها با هم تداخل نکنند.
+    """
     state = load_state()
-    state["last_signature"] = signature
-    state["last_action"] = action
-    state["last_sent_ts"] = ts
+    suffix = "" if asset == "gold" else f"_{asset}"
+    state[f"last_signature{suffix}"] = signature
+    state[f"last_action{suffix}"] = action
+    state[f"last_sent_ts{suffix}"] = ts
     save_state(state)
 
 
-def is_new_signal(signature: str) -> bool:
-    return load_state().get("last_signature", "") != signature
+def is_new_signal(signature: str, *, asset: str = "gold") -> bool:
+    suffix = "" if asset == "gold" else f"_{asset}"
+    return load_state().get(f"last_signature{suffix}", "") != signature

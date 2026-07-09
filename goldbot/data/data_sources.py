@@ -30,10 +30,14 @@ BRSAPI_URL = "https://api.brsapi.ir/Market/Gold_Currency.php"
 
 # tgju symbol → معنای آن. ریال است؛ ÷۱۰ → تومان (به‌جز ons که دلار است).
 TGJU_SYMBOLS = {
-    "gold18": "geram18",        # طلای ۱۸ عیار (ریال)
-    "usd": "price_dollar_rl",   # دلار آزاد (ریال)
-    "ounce": "ons",             # انس جهانی طلا (دلار)
+    "gold18": "geram18",         # طلای ۱۸ عیار (ریال)
+    "usd": "price_dollar_rl",    # دلار آزاد (ریال)
+    "ounce": "ons",              # انس جهانی طلا (دلار)
+    "tether": "crypto-tether-irr",  # تتر/تومان بازار داخلی (ریال)
 }
+
+# کلیدهایی که واحدشان ریال است (÷۱۰ → تومان). ounce با دلار جهانی می‌ماند.
+_RIAL_KEYS = ("gold18", "usd", "tether")
 
 RIAL_TO_TOMAN = 10.0
 
@@ -103,7 +107,7 @@ def fetch_tgju_history(symbol_key: str, *, to_toman: bool = True,
     if swap.any():
         df.loc[swap, ["high", "low"]] = df.loc[swap, ["low", "high"]].values
 
-    is_rial = symbol_key in ("gold18", "usd")
+    is_rial = symbol_key in _RIAL_KEYS
     if to_toman and is_rial:
         df[["open", "high", "low", "close"]] /= RIAL_TO_TOMAN
 
@@ -152,7 +156,7 @@ def fetch_tgju_spot(symbol_key: str, *, timeout: int = 12) -> dict[str, Any]:
         info = data.get("response", {}).get("info", {})
         if not summary:
             return {}
-        is_rial = symbol_key in ("gold18", "usd")
+        is_rial = symbol_key in _RIAL_KEYS
         div = RIAL_TO_TOMAN if is_rial else 1.0
         price = _parse_plain(summary, "price", div)
         if price is None or price <= 0:
@@ -291,10 +295,10 @@ def _merge_live_candle(df: pd.DataFrame,
 def load_market(api_key: str | None = None, *, lookback: int | None = 400,
                 merge_live: bool = True) -> dict[str, Any]:
     """همه‌ی داده‌ها را بارگیری و نرمال می‌کند."""
-    out: dict[str, Any] = {"gold18": None, "ounce": None, "usd": None,
+    out: dict[str, Any] = {"gold18": None, "ounce": None, "usd": None, "tether": None,
                            "live": {}, "meta": {"ok": [], "failed": []}}
 
-    for key in ("gold18", "usd", "ounce"):
+    for key in ("gold18", "usd", "ounce", "tether"):
         try:
             df = fetch_tgju_history(key)
             if lookback:
@@ -312,12 +316,12 @@ def load_market(api_key: str | None = None, *, lookback: int | None = 400,
             out["meta"]["ok"].append("yfinance:ounce")
 
     # قیمت لحظه‌ای: tgju spot اول (رایگان، بدون کلید)، BrsApi به‌عنوان backup
-    live: dict[str, Any] = {"gold18": None, "ounce": None, "usd": None,
+    live: dict[str, Any] = {"gold18": None, "ounce": None, "usd": None, "tether": None,
                              "date": "", "time": "", "source": "none"}
     spot_raw: dict[str, dict] = {}  # key → {price, open, high, low, time}
 
     # --- منبع اول: tgju profile (رایگان) ---
-    for k in ("gold18", "usd", "ounce"):
+    for k in ("gold18", "usd", "ounce", "tether"):
         sd = fetch_tgju_spot(k)
         if sd.get("price"):
             spot_raw[k] = sd
@@ -345,7 +349,7 @@ def load_market(api_key: str | None = None, *, lookback: int | None = 400,
     out["live"] = live
 
     if merge_live:
-        for k in ("gold18", "usd", "ounce"):
+        for k in ("gold18", "usd", "ounce", "tether"):
             if out[k] is not None:
                 # اگر tgju spot OHLC کامل داشت، همه ستون‌ها به‌روز می‌شوند
                 live_val = spot_raw.get(k) or live.get(k)
@@ -359,7 +363,7 @@ def data_freshness(market: dict) -> dict[str, Any]:
     import datetime as _dt
     rep: dict[str, Any] = {}
     today = pd.Timestamp.now().normalize()
-    for k in ("gold18", "ounce", "usd"):
+    for k in ("gold18", "ounce", "usd", "tether"):
         df = market.get(k)
         if df is None or df.empty:
             rep[k] = {"ok": False, "reason": "بدون داده"}
@@ -373,7 +377,7 @@ def data_freshness(market: dict) -> dict[str, Any]:
             "rows": int(len(df)),
             "last_close": float(df["close"].iloc[-1]),
         }
-    rep["live"] = {k: market["live"].get(k) for k in ("gold18", "ounce", "usd")}
+    rep["live"] = {k: market["live"].get(k) for k in ("gold18", "ounce", "usd", "tether")}
     src = market["live"].get("source", "?")
     t = market["live"].get("time", "")
     d = market["live"].get("date", "")
@@ -387,14 +391,14 @@ if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     logging.basicConfig(level=logging.INFO)
     m = load_market()
-    for k in ("gold18", "ounce", "usd"):
+    for k in ("gold18", "ounce", "usd", "tether"):
         df = m[k]
         if df is None:
             print(f"{k}: ❌ داده‌ای نیست")
             continue
         print(f"\n=== {k} === ({len(df)} کندل، آخرین تاریخ {df.index[-1].date()})")
         print(df.tail(3).to_string())
-    print("\nlive:", {k: m["live"].get(k) for k in ("gold18", "ounce", "usd")})
+    print("\nlive:", {k: m["live"].get(k) for k in ("gold18", "ounce", "usd", "tether")})
     print("meta:", m["meta"])
     import json
     print("\nfreshness:", json.dumps(data_freshness(m), ensure_ascii=False))

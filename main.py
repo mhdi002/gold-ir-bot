@@ -41,7 +41,7 @@ def cmd_verify(args):
     api_key = os.getenv("BRSAPI_KEY", "")
     m = load_market(api_key)
     fr = data_freshness(m)
-    for k in ("gold18", "ounce", "usd"):
+    for k in ("gold18", "ounce", "usd", "tether"):
         r = fr.get(k, {})
         mark = "✅" if r.get("ok") else "❌"
         print(f"   {mark} {k}: {r.get('rows','?')} کندل | آخرین {r.get('last_date','?')} "
@@ -57,6 +57,18 @@ def cmd_verify(args):
               f"حباب: {rep.bubble*100:+.2f}% | محرک: {rep.driver} | تأخیر: {rep.lag_days} روز")
         ok = abs(rep.bubble) < 0.30
         print(f"   {'✅' if ok else '⚠️'} حباب در محدوده {'منطقی' if ok else 'غیرعادی'} است")
+    except Exception as exc:
+        print(f"   ❌ خطا: {exc}")
+
+    print("\n۲ب) پرمیوم تتر نسبت به دلار آزاد:")
+    try:
+        from goldbot.analysis.analyzer import analyze_tether
+        tsig = analyze_tether(m).as_dict()
+        corr = tsig.get("correlation", {})
+        print(f"   قیمت تتر: {corr.get('actual','?'):,.0f} | نرخ دلار: {corr.get('fair_value','?'):,.0f} | "
+              f"پرمیوم: {corr.get('bubble_pct','?'):+}% | سیگنال: {tsig['action']}")
+        ok2 = abs(corr.get('bubble_pct', 0) or 0) < 25
+        print(f"   {'✅' if ok2 else '⚠️'} پرمیوم در محدوده {'منطقی' if ok2 else 'غیرعادی'} است")
     except Exception as exc:
         print(f"   ❌ خطا: {exc}")
 
@@ -100,34 +112,40 @@ def cmd_verify(args):
     print("\n══════════ پایان بررسی ══════════")
 
 
+def _get_analyzer(asset: str):
+    from goldbot.analysis.analyzer import analyze, analyze_tether
+    return analyze_tether if asset == "tether" else analyze
+
+
 def cmd_analyze_once(args):
     from goldbot.data.data_sources import load_market
-    from goldbot.analysis.analyzer import analyze
     m = load_market(os.getenv("BRSAPI_KEY", ""))
-    sig = analyze(m).as_dict()
+    sig = _get_analyzer(args.asset)(m).as_dict()
     print(json.dumps(sig, ensure_ascii=False, indent=2))
 
 
 def cmd_chart(args):
     from goldbot.data.data_sources import load_market
-    from goldbot.analysis.analyzer import analyze
-    from goldbot.bot.chart import render_chart
+    from goldbot.bot.chart import render_chart, render_tether_chart
     m = load_market(os.getenv("BRSAPI_KEY", ""))
-    sig = analyze(m).as_dict()
-    out = args.out or "output/chart.png"
-    path = render_chart(m, sig, out)
+    sig = _get_analyzer(args.asset)(m).as_dict()
+    if args.asset == "tether":
+        out = args.out or "output/chart_tether.png"
+        path = render_tether_chart(m, sig, out)
+    else:
+        out = args.out or "output/chart.png"
+        path = render_chart(m, sig, out)
     print(f"✅ چارت ساخته شد: {path}")
 
 
 def cmd_explain(args):
     from goldbot.data.data_sources import load_market
-    from goldbot.analysis.analyzer import analyze
     from goldbot.intel.news_ir import gather_iran_news
     from goldbot.intel.llm_explain import explain
     m = load_market(os.getenv("BRSAPI_KEY", ""))
-    sig = analyze(m).as_dict()
+    sig = _get_analyzer(args.asset)(m).as_dict()
     news = gather_iran_news()
-    text, raw = explain(sig, news, use_llm=not args.no_llm)
+    text, raw = explain(sig, news, use_llm=not args.no_llm, asset=args.asset)
     print(f"[منبع تحلیل: {raw.get('_source')}]\n")
     print(text)
 
@@ -136,14 +154,16 @@ def cmd_send_once(args):
     from goldbot.bot.bale_bot import BaleBot
     from goldbot.bot.runner import run_analysis_cycle
     bot = BaleBot()
-    res = run_analysis_cycle(bot, force=True, use_llm=not args.no_llm, send_hold=True)
+    res = run_analysis_cycle(bot, force=True, use_llm=not args.no_llm, send_hold=True,
+                              asset=args.asset)
     print(json.dumps(res, ensure_ascii=False, indent=2))
 
 
 def cmd_bot(args):
     from goldbot.bot.runner import run_bot
     run_bot(analysis_interval_min=args.interval, use_llm=not args.no_llm,
-            send_hold=args.send_hold, heartbeat_hours=args.heartbeat)
+            send_hold=args.send_hold, heartbeat_hours=args.heartbeat,
+            include_tether=not args.no_tether)
 
 
 def main():
@@ -151,16 +171,21 @@ def main():
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("verify", help="بررسی سلامت همه اجزا")
-    sub.add_parser("analyze-once", help="یک تحلیل و چاپ JSON")
+
+    pa = sub.add_parser("analyze-once", help="یک تحلیل و چاپ JSON")
+    pa.add_argument("--asset", choices=["gold", "tether"], default="gold")
 
     pc = sub.add_parser("chart", help="ساخت نمودار")
     pc.add_argument("--out", default=None)
+    pc.add_argument("--asset", choices=["gold", "tether"], default="gold")
 
     pe = sub.add_parser("explain", help="تحلیل + متن فارسی")
     pe.add_argument("--no-llm", action="store_true", help="بدون Ollama (fallback قانون‌محور)")
+    pe.add_argument("--asset", choices=["gold", "tether"], default="gold")
 
     ps = sub.add_parser("send-once", help="ارسال فوری سیگنال به مشترکین")
     ps.add_argument("--no-llm", action="store_true")
+    ps.add_argument("--asset", choices=["gold", "tether"], default="gold")
 
     pb = sub.add_parser("bot", help="اجرای حلقه دائمی ربات")
     pb.add_argument("--interval", type=int, default=10, help="فاصله تحلیل (دقیقه)")
@@ -168,6 +193,8 @@ def main():
     pb.add_argument("--send-hold", action="store_true", help="سیگنال HOLD هم ارسال شود")
     pb.add_argument("--heartbeat", type=float, default=6.0,
                     help="هر چند ساعت بی‌پیامی، پیام «فعال است» بفرست (۰=خاموش)")
+    pb.add_argument("--no-tether", action="store_true",
+                    help="تحلیل تتر را در حلقه ربات غیرفعال کن (فقط طلا)")
 
     args = p.parse_args()
     _setup_logging()
